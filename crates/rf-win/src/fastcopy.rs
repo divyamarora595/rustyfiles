@@ -313,8 +313,10 @@ impl Plan {
     /// Applies the user's answers to the conflicts.
     fn resolve(&mut self, answers: &[Resolve]) {
         let conflicts = std::mem::take(&mut self.conflicts);
+        let mut replaced = HashSet::new();
         for ((c, mut job), r) in conflicts.into_iter().zip(answers.iter().cloned()) {
-            let r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
+            // issue 2190: two sources of one name clash with one file; only the first may replace it
+            let r = if r == Resolve::Replace && (c.mismatched() || !replaced.insert(key(&c.dst))) { Resolve::KeepBoth } else { r };
             match r {
                 Resolve::Skip => {}
                 Resolve::Replace => {
@@ -1771,6 +1773,29 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("a (2).txt")).unwrap(), b"kaynaktaki a (2)");
         assert_eq!(std::fs::read(dst.join("a (3).txt")).unwrap(), b"yeni a");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_sources_of_one_name_both_replaced_lose_neither() {
+        // issue 2190: both answers were "Replace", both wrote one path, and a move then removed both sources
+        for kind in [Transfer::Copy, Transfer::Move] {
+            let base = base("replace-twice");
+            let (a, b, dst) = (base.join("a"), base.join("b"), base.join("hedef"));
+            for (dir, text) in [(&a, "from a"), (&b, "from b"), (&dst, "there before")] {
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::write(dir.join("report.txt"), text).unwrap();
+            }
+            let t = Arc::new(answering(Resolve::Replace));
+            let sources = [a.join("report.txt"), b.join("report.txt")];
+            assert!(transfer(kind, &sources, &dst, t.clone()).unwrap());
+            assert_eq!(std::fs::read(dst.join("report.txt")).unwrap(), b"from a", "the first replaces the one there");
+            assert_eq!(std::fs::read(dst.join("report (2).txt")).unwrap(), b"from b", "the second is kept beside it");
+            // Undo moves each pair back: two pairs naming one destination returned a file to the wrong folder
+            let pairs = t.results.lock().unwrap().clone();
+            assert_eq!(pairs.len(), 2, "{pairs:?}");
+            assert_ne!(pairs[0].1, pairs[1].1, "{pairs:?}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     #[test]
